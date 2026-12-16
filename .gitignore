@@ -1,0 +1,12 @@
+# Compiled output
+bin/
+*.class
+sources.txt
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
+.vscode/
+*.log
