@@ -11,6 +11,7 @@ import com.vaygo.model.Booking;
 import com.vaygo.model.Complaint;
 import com.vaygo.model.Ride;
 import com.vaygo.model.User;
+import com.vaygo.util.AppExecutor;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -27,6 +28,8 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.text.SimpleDateFormat;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * VAYGO Campus Admin Console — Full Admin controls, Women Safety SOS Alerts,
@@ -52,6 +55,7 @@ public class AdminDashboardPanel extends JPanel {
     private TableRowSorter<DefaultTableModel> sorterUsers;
     private JTextField txtUserSearch, txtSqlQuery;
     private JComboBox<String> comboDbTables;
+    private final AtomicBoolean refreshingAdmin = new AtomicBoolean(false);
 
     public AdminDashboardPanel(VaygoGUI mainApp, Admin admin) {
         this.mainApp = mainApp;
@@ -543,72 +547,111 @@ public class AdminDashboardPanel extends JPanel {
     }
 
     private void refreshAllAdminData() {
-        try {
-            List<User> users = userDAO.getAllUsers();
-            modelUsers.setRowCount(0);
-            for (User u : users) {
-                modelUsers.addRow(new Object[]{
-                        u.getUserId(), u.getName(), u.getEmail(), u.getRole(),
-                        u.getGender(), u.getStudentId(), String.format("%.1f ★", u.getTrustScore()),
-                        u.isVerified() ? "VERIFIED" : "PENDING"
-                });
-            }
-            lblStatUsers.setText(String.valueOf(users.size()));
+        if (!refreshingAdmin.compareAndSet(false, true)) return;
 
-            List<Ride> rides = rideDAO.getAllRides();
-            modelRides.setRowCount(0);
-            for (Ride r : rides) {
-                modelRides.addRow(new Object[]{
-                        r.getRideId(), r.getDriverName(),
-                        r.getSourceLocation() + " → " + r.getDestinationLocation(),
-                        r.getDepartureTime() != null ? UIUtils.formatIndianDateTime(r.getDepartureTime()) : "",
-                        r.getVehicleModel(), r.getAvailableSeats() + "/" + r.getTotalSeats(),
-                        "₹" + String.format("%.0f", r.getCostPerSeat()), r.getStatus()
-                });
-            }
+        CompletableFuture<List<User>> usersFuture = CompletableFuture.supplyAsync(() -> {
+            try { return userDAO.getAllUsers(); } catch (SQLException e) { return List.of(); }
+        }, AppExecutor.getPool());
 
-            List<Booking> bookings = bookingDAO.getAllBookings();
-            modelBookings.setRowCount(0);
-            for (Booking b : bookings) {
-                modelBookings.addRow(new Object[]{
-                        b.getBookingId(), b.getPassengerName(), b.getDriverName(),
-                        b.getPickupPoint() + " → " + b.getDropPoint(),
-                        b.getSeatsRequested(), "₹" + String.format("%.0f", b.getFareAmount()), b.getStatus()
-                });
-            }
+        CompletableFuture<List<Ride>> ridesFuture = CompletableFuture.supplyAsync(() -> {
+            try { return rideDAO.getAllRides(); } catch (SQLException e) { return List.of(); }
+        }, AppExecutor.getPool());
 
-            List<Complaint> complaints = complaintDAO.getAllComplaints();
-            modelComplaints.setRowCount(0);
-            for (Complaint c : complaints) {
-                modelComplaints.addRow(new Object[]{
-                        c.getComplaintId(), c.getFilerName(), c.getAccusedName(),
-                        c.getSubject(), c.getDescription(), c.getStatus(),
-                        c.getAdminNotes() != null ? c.getAdminNotes() : ""
-                });
-            }
+        CompletableFuture<List<Booking>> bookingsFuture = CompletableFuture.supplyAsync(() -> {
+            try { return bookingDAO.getAllBookings(); } catch (SQLException e) { return List.of(); }
+        }, AppExecutor.getPool());
 
-            List<SafetyDAO.SosAlert> alerts = safetyDAO.getAllAlerts();
-            modelSos.setRowCount(0);
-            int activeSos = 0;
-            for (SafetyDAO.SosAlert a : alerts) {
-                if ("ACTIVE".equalsIgnoreCase(a.status)) activeSos++;
-                modelSos.addRow(new Object[]{
-                        a.alertId, a.userName, a.userPhone,
-                        a.rideId != null ? a.rideId : "-", a.locationText, a.status,
-                        a.createdAt != null ? UIUtils.formatIndianDateTime(a.createdAt) : ""
-                });
-            }
-            navDisputes.setText(activeSos > 0 ? "🆘   Safety & SOS (" + activeSos + ")" : "🆘   Safety & SOS");
+        CompletableFuture<List<Complaint>> complaintsFuture = CompletableFuture.supplyAsync(() -> {
+            try { return complaintDAO.getAllComplaints(); } catch (SQLException e) { return List.of(); }
+        }, AppExecutor.getPool());
 
+        CompletableFuture<List<SafetyDAO.SosAlert>> alertsFuture = CompletableFuture.supplyAsync(() -> {
+            try { return safetyDAO.getAllAlerts(); } catch (SQLException e) { return List.of(); }
+        }, AppExecutor.getPool());
+
+        CompletableFuture<double[]> summaryFuture = CompletableFuture.supplyAsync(() -> {
             try (Connection conn = DBConnection.getConnection();
                  Statement st = conn.createStatement();
                  ResultSet rs = st.executeQuery("SELECT * FROM v_platform_summary")) {
                 if (rs.next()) {
-                    lblStatRides.setText(String.valueOf(rs.getInt("total_completed_rides")));
-                    lblStatFare.setText("₹" + String.format("%.0f", rs.getDouble("total_fare_shared")));
-                    lblStatCo2.setText(String.format("%.1f kg", rs.getDouble("total_co2_saved_kg")));
+                    return new double[]{
+                            rs.getInt("total_completed_rides"),
+                            rs.getDouble("total_fare_shared"),
+                            rs.getDouble("total_co2_saved_kg")
+                    };
                 }
             } catch (SQLException ignored) {}
-        } catch (SQLException ignored) {}
+            return null;
+        }, AppExecutor.getPool());
+
+        CompletableFuture.allOf(usersFuture, ridesFuture, bookingsFuture, complaintsFuture, alertsFuture, summaryFuture)
+                .whenComplete((ignored, err) -> SwingUtilities.invokeLater(() -> {
+                    try {
+                        List<User> users = usersFuture.join();
+                        modelUsers.setRowCount(0);
+                        for (User u : users) {
+                            modelUsers.addRow(new Object[]{
+                                    u.getUserId(), u.getName(), u.getEmail(), u.getRole(),
+                                    u.getGender(), u.getStudentId(), String.format("%.1f ★", u.getTrustScore()),
+                                    u.isVerified() ? "VERIFIED" : "PENDING"
+                            });
+                        }
+                        lblStatUsers.setText(String.valueOf(users.size()));
+
+                        List<Ride> rides = ridesFuture.join();
+                        modelRides.setRowCount(0);
+                        for (Ride r : rides) {
+                            modelRides.addRow(new Object[]{
+                                    r.getRideId(), r.getDriverName(),
+                                    r.getSourceLocation() + " → " + r.getDestinationLocation(),
+                                    r.getDepartureTime() != null ? UIUtils.formatIndianDateTime(r.getDepartureTime()) : "",
+                                    r.getVehicleModel(), r.getAvailableSeats() + "/" + r.getTotalSeats(),
+                                    "₹" + String.format("%.0f", r.getCostPerSeat()), r.getStatus()
+                            });
+                        }
+
+                        List<Booking> bookings = bookingsFuture.join();
+                        modelBookings.setRowCount(0);
+                        for (Booking b : bookings) {
+                            modelBookings.addRow(new Object[]{
+                                    b.getBookingId(), b.getPassengerName(), b.getDriverName(),
+                                    b.getPickupPoint() + " → " + b.getDropPoint(),
+                                    b.getSeatsRequested(), "₹" + String.format("%.0f", b.getFareAmount()), b.getStatus()
+                            });
+                        }
+
+                        List<Complaint> complaints = complaintsFuture.join();
+                        modelComplaints.setRowCount(0);
+                        for (Complaint c : complaints) {
+                            modelComplaints.addRow(new Object[]{
+                                    c.getComplaintId(), c.getFilerName(), c.getAccusedName(),
+                                    c.getSubject(), c.getDescription(), c.getStatus(),
+                                    c.getAdminNotes() != null ? c.getAdminNotes() : ""
+                            });
+                        }
+
+                        List<SafetyDAO.SosAlert> alerts = alertsFuture.join();
+                        modelSos.setRowCount(0);
+                        int activeSos = 0;
+                        for (SafetyDAO.SosAlert a : alerts) {
+                            if ("ACTIVE".equalsIgnoreCase(a.status)) activeSos++;
+                            modelSos.addRow(new Object[]{
+                                    a.alertId, a.userName, a.userPhone,
+                                    a.rideId != null ? a.rideId : "-", a.locationText, a.status,
+                                    a.createdAt != null ? UIUtils.formatIndianDateTime(a.createdAt) : ""
+                            });
+                        }
+                        navDisputes.setText(activeSos > 0 ? "🆘   Safety & SOS (" + activeSos + ")" : "🆘   Safety & SOS");
+
+                        double[] summary = summaryFuture.join();
+                        if (summary != null) {
+                            lblStatRides.setText(String.valueOf((int) summary[0]));
+                            lblStatFare.setText("₹" + String.format("%.0f", summary[1]));
+                            lblStatCo2.setText(String.format("%.1f kg", summary[2]));
+                        }
+                    } finally {
+                        refreshingAdmin.set(false);
+                    }
+                }));
     }
 }

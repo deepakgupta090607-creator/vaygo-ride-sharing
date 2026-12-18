@@ -6,6 +6,7 @@ import com.vaygo.model.*;
 import com.vaygo.service.BookingService;
 import com.vaygo.service.FareCalculator;
 import com.vaygo.service.RideService;
+import com.vaygo.util.AppExecutor;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -18,6 +19,8 @@ import java.text.SimpleDateFormat;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * VAYGO Driver Dashboard — Sidebar navigation, live fare/eco preview,
@@ -53,6 +56,7 @@ public class DriverDashboardPanel extends JPanel {
     private List<Ride> myRides = new ArrayList<>();
     private List<Vehicle> myVehicles = new ArrayList<>();
     private Timer autoRefreshTimer;
+    private final AtomicBoolean refreshing = new AtomicBoolean(false);
 
     public DriverDashboardPanel(VaygoGUI mainApp, Driver driver,
                                 RideService rideService, BookingService bookingService) {
@@ -488,38 +492,71 @@ public class DriverDashboardPanel extends JPanel {
 
     // ─── Data Loading & Rendering ────────────────────────────────────────────
     private void loadVehicles() {
-        try {
-            myVehicles = vehicleDAO.getVehiclesByDriverId(driver.getUserId());
-            comboVehicles.removeAllItems();
-            for (Vehicle v : myVehicles) {
-                comboVehicles.addItem(new VehicleItem(v));
-            }
-            renderVehicles();
-        } catch (SQLException ignored) {}
+        AppExecutor.supplyAsync(
+                () -> vehicleDAO.getVehiclesByDriverId(driver.getUserId()),
+                vehicles -> {
+                    myVehicles = vehicles;
+                    comboVehicles.removeAllItems();
+                    for (Vehicle v : myVehicles) {
+                        comboVehicles.addItem(new VehicleItem(v));
+                    }
+                    renderVehicles();
+                },
+                err -> {}
+        );
     }
 
     private void refreshAllData() {
-        try {
-            myRides = rideService.getRidesByDriver(driver.getUserId());
-            allBookings = bookingService.getDriverIncomingBookings(driver.getUserId());
+        if (!refreshing.compareAndSet(false, true)) return;
 
-            int pendingCount = 0;
-            double earned = 0;
-            for (Booking b : allBookings) {
-                if ("PENDING".equalsIgnoreCase(b.getStatus())) pendingCount++;
-                if ("ACCEPTED".equalsIgnoreCase(b.getStatus()) || "COMPLETED".equalsIgnoreCase(b.getStatus())) {
-                    earned += b.getFareAmount();
-                }
+        CompletableFuture<List<Ride>> ridesFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                return rideService.getRidesByDriver(driver.getUserId());
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
             }
+        }, AppExecutor.getPool());
 
-            lblStatRides.setText(String.valueOf(myRides.size()));
-            lblStatPending.setText(String.valueOf(pendingCount));
-            lblStatEarned.setText("₹" + String.format("%.0f", earned));
-            navRequests.setText(pendingCount > 0 ? "📩   Requests (" + pendingCount + ")" : "📩   Booking Requests");
+        CompletableFuture<List<Booking>> bookingsFuture = CompletableFuture.supplyAsync(() -> {
+            try {
+                return bookingService.getDriverIncomingBookings(driver.getUserId());
+            } catch (SQLException e) {
+                throw new RuntimeException(e);
+            }
+        }, AppExecutor.getPool());
 
-            renderRequests();
-            renderRides();
-        } catch (SQLException ignored) {}
+        ridesFuture.thenCombine(bookingsFuture, (rides, bookings) -> new Object[]{rides, bookings})
+                .whenComplete((data, err) -> SwingUtilities.invokeLater(() -> {
+                    try {
+                        if (err != null || data == null) return;
+                        @SuppressWarnings("unchecked")
+                        List<Ride> rides = (List<Ride>) data[0];
+                        @SuppressWarnings("unchecked")
+                        List<Booking> bookings = (List<Booking>) data[1];
+
+                        myRides = rides;
+                        allBookings = bookings;
+
+                        int pendingCount = 0;
+                        double earned = 0;
+                        for (Booking b : allBookings) {
+                            if ("PENDING".equalsIgnoreCase(b.getStatus())) pendingCount++;
+                            if ("ACCEPTED".equalsIgnoreCase(b.getStatus()) || "COMPLETED".equalsIgnoreCase(b.getStatus())) {
+                                earned += b.getFareAmount();
+                            }
+                        }
+
+                        lblStatRides.setText(String.valueOf(myRides.size()));
+                        lblStatPending.setText(String.valueOf(pendingCount));
+                        lblStatEarned.setText("₹" + String.format("%.0f", earned));
+                        navRequests.setText(pendingCount > 0 ? "📩   Requests (" + pendingCount + ")" : "📩   Booking Requests");
+
+                        renderRequests();
+                        renderRides();
+                    } finally {
+                        refreshing.set(false);
+                    }
+                }));
     }
 
     private void renderRequests() {

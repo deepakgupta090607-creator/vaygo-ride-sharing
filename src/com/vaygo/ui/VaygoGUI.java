@@ -11,6 +11,7 @@ import com.vaygo.service.BookingService;
 import com.vaygo.service.BookingServiceImpl;
 import com.vaygo.service.RideService;
 import com.vaygo.service.RideServiceImpl;
+import com.vaygo.util.AppExecutor;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -170,14 +171,24 @@ public class VaygoGUI extends JFrame {
     }
 
     public void refreshDbStatus() {
-        boolean ok = DBConnection.testConnection();
-        if (ok) {
-            btnDbStatus.setText("● MySQL Connected");
-            btnDbStatus.setForeground(new Color(110, 231, 183));
-        } else {
-            btnDbStatus.setText("● DB Offline (Setup)");
-            btnDbStatus.setForeground(new Color(253, 164, 175));
-        }
+        btnDbStatus.setText("● Checking DB...");
+        btnDbStatus.setForeground(new Color(167, 243, 208));
+        AppExecutor.supplyAsync(
+                DBConnection::testConnection,
+                ok -> {
+                    if (ok) {
+                        btnDbStatus.setText("● MySQL Connected");
+                        btnDbStatus.setForeground(new Color(110, 231, 183));
+                    } else {
+                        btnDbStatus.setText("● DB Offline (Setup)");
+                        btnDbStatus.setForeground(new Color(253, 164, 175));
+                    }
+                },
+                err -> {
+                    btnDbStatus.setText("● DB Offline (Setup)");
+                    btnDbStatus.setForeground(new Color(253, 164, 175));
+                }
+        );
     }
 
     public void openDatabaseSetupDialog() {
@@ -217,23 +228,61 @@ public class VaygoGUI extends JFrame {
 
         btnTest.addActionListener(e -> {
             saveAndApplyDbConfig(txtUrl.getText().trim(), txtUser.getText().trim(), new String(txtPass.getPassword()));
-            boolean ok = DBConnection.testConnection();
-            refreshDbStatus();
-            lblTestResult.setText(ok ? "✓ Connected to MySQL successfully!" : "✗ Connection failed. Check MySQL service & password.");
-            lblTestResult.setForeground(ok ? UIUtils.STATUS_SUCCESS_FG : UIUtils.STATUS_DANGER_FG);
+            btnTest.setEnabled(false);
+            btnInit.setEnabled(false);
+            lblTestResult.setText("Testing MySQL connection...");
+            lblTestResult.setForeground(UIUtils.TEXT_MUTED);
+            AppExecutor.supplyAsync(
+                    DBConnection::testConnection,
+                    ok -> {
+                        btnTest.setEnabled(true);
+                        btnInit.setEnabled(true);
+                        refreshDbStatus();
+                        lblTestResult.setText(ok ? "✓ Connected to MySQL successfully!" : "✗ Connection failed. Check MySQL service & password.");
+                        lblTestResult.setForeground(ok ? UIUtils.STATUS_SUCCESS_FG : UIUtils.STATUS_DANGER_FG);
+                    },
+                    err -> {
+                        btnTest.setEnabled(true);
+                        btnInit.setEnabled(true);
+                        lblTestResult.setText("✗ Connection failed: " + err.getMessage());
+                        lblTestResult.setForeground(UIUtils.STATUS_DANGER_FG);
+                    }
+            );
         });
 
         btnInit.addActionListener(e -> {
             saveAndApplyDbConfig(txtUrl.getText().trim(), txtUser.getText().trim(), new String(txtPass.getPassword()));
-            if (DBConnection.testConnection()) {
-                DBConnection.executeSqlScript(new File("database/vaygo.sql"));
-                refreshDbStatus();
-                UIUtils.showToast(this, "Database schema & sample data loaded!", true);
-                dlg.dispose();
-            } else {
-                lblTestResult.setText("✗ Cannot load schema: MySQL connection failed.");
-                lblTestResult.setForeground(UIUtils.STATUS_DANGER_FG);
-            }
+            btnTest.setEnabled(false);
+            btnInit.setEnabled(false);
+            lblTestResult.setText("Connecting & loading schema...");
+            lblTestResult.setForeground(UIUtils.TEXT_MUTED);
+            AppExecutor.supplyAsync(
+                    () -> {
+                        if (!DBConnection.testConnection()) {
+                            return false;
+                        }
+                        DBConnection.executeSqlScript(new File("database/vaygo.sql"));
+                        return true;
+                    },
+                    ok -> {
+                        btnTest.setEnabled(true);
+                        btnInit.setEnabled(true);
+                        if (ok) {
+                            refreshDbStatus();
+                            UIUtils.showToast(this, "Database schema & sample data loaded!", true);
+                            dlg.dispose();
+                        } else {
+                            lblTestResult.setText("✗ Cannot load schema: MySQL connection failed.");
+                            lblTestResult.setForeground(UIUtils.STATUS_DANGER_FG);
+                        }
+                    },
+                    err -> {
+                        btnTest.setEnabled(true);
+                        btnInit.setEnabled(true);
+                        lblTestResult.setText("✗ Schema load error: " + err.getMessage());
+                        lblTestResult.setForeground(UIUtils.STATUS_DANGER_FG);
+                    }
+            );
         });
 
         actions.add(btnTest);
@@ -327,9 +376,16 @@ public class VaygoGUI extends JFrame {
     public static void launch() {
         UIUtils.initializeLookAndFeel();
         SwingUtilities.invokeLater(() -> {
-            DBConnection.initializeDatabaseIfRequired();
             VaygoGUI gui = new VaygoGUI();
             gui.setVisible(true);
+            AppExecutor.supplyAsync(
+                    () -> {
+                        DBConnection.initializeDatabaseIfRequired();
+                        return null;
+                    },
+                    ignored -> gui.refreshDbStatus(),
+                    ignored -> gui.refreshDbStatus()
+            );
         });
     }
 }

@@ -4,6 +4,7 @@ import com.formdev.flatlaf.FlatClientProperties;
 import com.vaygo.exceptions.VaygoAuthException;
 import com.vaygo.model.User;
 import com.vaygo.service.AuthService;
+import com.vaygo.util.AppExecutor;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -11,6 +12,7 @@ import java.awt.*;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.GeneralPath;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * VAYGO Login Panel — Modern split-screen auth with animated route hero,
@@ -22,6 +24,7 @@ public class LoginPanel extends JPanel {
 
     private final CardLayout authCardLayout = new CardLayout();
     private final JPanel authCards = new JPanel(authCardLayout);
+    private final AtomicBoolean authInProgress = new AtomicBoolean(false);
     private JButton btnTabSignIn, btnTabRegister;
 
     // Sign In fields
@@ -281,19 +284,33 @@ public class LoginPanel extends JPanel {
     }
 
     private void performLogin(String email, String password) {
-        lblLoginStatus.setText(" ");
-        try {
-            User user = authService.login(email, password);
-            mainApp.onUserLoggedIn(user);
-        } catch (VaygoAuthException ex) {
-            lblLoginStatus.setText("✗  " + ex.getMessage());
-        } catch (Exception ex) {
-            lblLoginStatus.setText("✗  Database offline. Click 'DB Offline' in top bar to setup.");
-        }
+        if (!authInProgress.compareAndSet(false, true)) return;
+        lblLoginStatus.setForeground(UIUtils.TEXT_MUTED);
+        lblLoginStatus.setText("Signing in...");
+        AppExecutor.supplyAsync(
+                () -> authService.login(email, password),
+                user -> {
+                    authInProgress.set(false);
+                    lblLoginStatus.setForeground(UIUtils.ACCENT_ROSE);
+                    lblLoginStatus.setText(" ");
+                    mainApp.onUserLoggedIn(user);
+                },
+                ex -> {
+                    authInProgress.set(false);
+                    lblLoginStatus.setForeground(UIUtils.ACCENT_ROSE);
+                    if (ex instanceof VaygoAuthException) {
+                        lblLoginStatus.setText("✗  " + ex.getMessage());
+                    } else {
+                        lblLoginStatus.setText("✗  Database offline. Click 'DB Offline' in top bar to setup.");
+                    }
+                }
+        );
     }
 
     private void performRegister() {
-        lblRegStatus.setText(" ");
+        if (!authInProgress.compareAndSet(false, true)) return;
+        lblRegStatus.setForeground(UIUtils.TEXT_MUTED);
+        lblRegStatus.setText("Creating account...");
         String name = txtRegName.getText().trim();
         String email = txtRegEmail.getText().trim();
         String phone = txtRegPhone.getText().trim();
@@ -301,19 +318,32 @@ public class LoginPanel extends JPanel {
         String college = txtCollege.getText().trim();
         String studentId = txtStudentId.getText().trim();
         String pass = new String(txtRegPassword.getPassword());
+        String gender = (String) comboGender.getSelectedItem();
 
-        try {
-            User user = authService.register(name, email, phone, pass, role, college, studentId);
-            String gender = (String) comboGender.getSelectedItem();
-            user.setGender(gender);
-            com.vaygo.database.DBConnection.executeUpdate("UPDATE users SET gender = ? WHERE user_id = ?", gender, user.getUserId());
-            UIUtils.showToast(mainApp, "Welcome to VAYGO, " + user.getName() + "!", true);
-            mainApp.onUserLoggedIn(user);
-        } catch (VaygoAuthException ex) {
-            lblRegStatus.setText("✗  " + ex.getMessage());
-        } catch (Exception ex) {
-            lblRegStatus.setText("✗  Registration failed: " + ex.getMessage());
-        }
+        AppExecutor.supplyAsync(
+                () -> {
+                    User user = authService.register(name, email, phone, pass, role, college, studentId);
+                    user.setGender(gender);
+                    com.vaygo.database.DBConnection.executeUpdate("UPDATE users SET gender = ? WHERE user_id = ?", gender, user.getUserId());
+                    return user;
+                },
+                user -> {
+                    authInProgress.set(false);
+                    lblRegStatus.setForeground(UIUtils.ACCENT_ROSE);
+                    lblRegStatus.setText(" ");
+                    UIUtils.showToast(mainApp, "Welcome to VAYGO, " + user.getName() + "!", true);
+                    mainApp.onUserLoggedIn(user);
+                },
+                ex -> {
+                    authInProgress.set(false);
+                    lblRegStatus.setForeground(UIUtils.ACCENT_ROSE);
+                    if (ex instanceof VaygoAuthException) {
+                        lblRegStatus.setText("✗  " + ex.getMessage());
+                    } else {
+                        lblRegStatus.setText("✗  Registration failed: " + ex.getMessage());
+                    }
+                }
+        );
     }
 
     // ─── Animated Hero Panel ─────────────────────────────────────────────────

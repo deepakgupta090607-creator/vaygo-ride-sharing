@@ -9,16 +9,16 @@ import java.util.Properties;
  * Manages database configuration loading from db.properties or system environments.
  */
 public class DBConfig {
-    private static String url = "jdbc:mysql://localhost:3306/vaygo_db?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Kolkata&createDatabaseIfNotExist=true";
-    private static String user = "root";
-    private static String password = "root";
-    private static String driver = "com.mysql.cj.jdbc.Driver";
+    private static volatile String url = "jdbc:mysql://localhost:3306/vaygo_db?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Kolkata&createDatabaseIfNotExist=true";
+    private static volatile String user = "root";
+    private static volatile String password = "root";
+    private static volatile String driver = "com.mysql.cj.jdbc.Driver";
 
     static {
         loadProperties();
     }
 
-    public static void loadProperties() {
+    public static synchronized void loadProperties() {
         Properties props = new Properties();
         // Try multiple locations for db.properties
         File[] candidateFiles = new File[] {
@@ -56,31 +56,31 @@ public class DBConfig {
         }
     }
 
-    public static String getUrl() {
+    public static synchronized String getUrl() {
         return url;
     }
 
-    public static void setUrl(String newUrl) {
+    public static synchronized void setUrl(String newUrl) {
         url = newUrl;
     }
 
-    public static String getUser() {
+    public static synchronized String getUser() {
         return user;
     }
 
-    public static void setUser(String newUser) {
+    public static synchronized void setUser(String newUser) {
         user = newUser;
     }
 
-    public static String getPassword() {
+    public static synchronized String getPassword() {
         return password;
     }
 
-    public static void setPassword(String newPassword) {
+    public static synchronized void setPassword(String newPassword) {
         password = newPassword;
     }
 
-    public static String getDriver() {
+    public static synchronized String getDriver() {
         return driver;
     }
 }

@@ -9,6 +9,7 @@ import com.vaygo.exceptions.RideNotFoundException;
 import com.vaygo.model.*;
 import com.vaygo.service.BookingService;
 import com.vaygo.service.RideService;
+import com.vaygo.util.AppExecutor;
 
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
@@ -20,6 +21,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * VAYGO Passenger Dashboard — Sidebar navigation, smart ride search,
@@ -55,6 +57,7 @@ public class PassengerDashboardPanel extends JPanel {
     private List<Booking> currentBookings = new ArrayList<>();
     private final Set<Integer> paidBookings = new HashSet<>();
     private Timer autoRefreshTimer;
+    private final AtomicBoolean refreshingBookings = new AtomicBoolean(false);
 
     public PassengerDashboardPanel(VaygoGUI mainApp, Passenger passenger,
                                    RideService rideService, BookingService bookingService) {
@@ -315,16 +318,21 @@ public class PassengerDashboardPanel extends JPanel {
     }
 
     private void loadAllAvailableRides() {
-        try {
-            List<Ride> rides = rideService.getAllActiveRides();
-            currentMatchResults = new ArrayList<>();
-            for (Ride r : rides) {
-                currentMatchResults.add(new RideMatchResult(r, 100.0, 100.0, 0L, "DIRECT_MATCH", "Available Ride"));
-            }
-            renderRidesList();
-        } catch (SQLException e) {
-            UIUtils.showToast(mainApp, "Could not load rides: " + e.getMessage(), false);
-        }
+        AppExecutor.supplyAsync(
+                () -> {
+                    List<Ride> rides = rideService.getAllActiveRides();
+                    List<RideMatchResult> results = new ArrayList<>();
+                    for (Ride r : rides) {
+                        results.add(new RideMatchResult(r, 100.0, 100.0, 0L, "DIRECT_MATCH", "Available Ride"));
+                    }
+                    return results;
+                },
+                results -> {
+                    currentMatchResults = results;
+                    renderRidesList();
+                },
+                e -> UIUtils.showToast(mainApp, "Could not load rides: " + e.getMessage(), false)
+        );
     }
 
     private void performSmartSearch() {
@@ -333,28 +341,33 @@ public class PassengerDashboardPanel extends JPanel {
         String vType = (String) comboVehicleFilter.getSelectedItem();
         boolean womenOnly = chkWomenOnly != null && chkWomenOnly.isSelected();
 
-        try {
-            List<RideMatchResult> matches;
-            if (pickup.isEmpty() && drop.isEmpty()) {
-                matches = new ArrayList<>();
-                for (Ride r : rideService.getAllActiveRides()) {
-                    matches.add(new RideMatchResult(r, 100.0, 100.0, 0L, "DIRECT_MATCH", "Available Ride"));
-                }
-            } else {
-                matches = rideService.searchRidesSmart(pickup, drop, new Timestamp(System.currentTimeMillis()));
-            }
-            currentMatchResults = new ArrayList<>();
-            for (RideMatchResult m : matches) {
-                boolean typeOk = "ALL".equals(vType) || vType.equalsIgnoreCase(m.getRide().getVehicleType());
-                boolean womenOk = !womenOnly || m.getRide().isWomenOnly();
-                if (typeOk && womenOk) {
-                    currentMatchResults.add(m);
-                }
-            }
-            renderRidesList();
-        } catch (SQLException e) {
-            UIUtils.showToast(mainApp, "Search error: " + e.getMessage(), false);
-        }
+        AppExecutor.supplyAsync(
+                () -> {
+                    List<RideMatchResult> matches;
+                    if (pickup.isEmpty() && drop.isEmpty()) {
+                        matches = new ArrayList<>();
+                        for (Ride r : rideService.getAllActiveRides()) {
+                            matches.add(new RideMatchResult(r, 100.0, 100.0, 0L, "DIRECT_MATCH", "Available Ride"));
+                        }
+                    } else {
+                        matches = rideService.searchRidesSmart(pickup, drop, new Timestamp(System.currentTimeMillis()));
+                    }
+                    List<RideMatchResult> filtered = new ArrayList<>();
+                    for (RideMatchResult m : matches) {
+                        boolean typeOk = "ALL".equals(vType) || vType.equalsIgnoreCase(m.getRide().getVehicleType());
+                        boolean womenOk = !womenOnly || m.getRide().isWomenOnly();
+                        if (typeOk && womenOk) {
+                            filtered.add(m);
+                        }
+                    }
+                    return filtered;
+                },
+                filtered -> {
+                    currentMatchResults = filtered;
+                    renderRidesList();
+                },
+                e -> UIUtils.showToast(mainApp, "Search error: " + e.getMessage(), false)
+        );
     }
 
     private void renderRidesList() {
@@ -553,31 +566,53 @@ public class PassengerDashboardPanel extends JPanel {
     }
 
     private void refreshBookings() {
-        try {
-            currentBookings = bookingService.getPassengerBookings(passenger.getUserId());
-            paidBookings.clear();
-            double spent = 0;
-            double co2 = 0;
-            for (Booking b : currentBookings) {
-                if ("ACCEPTED".equalsIgnoreCase(b.getStatus()) || "COMPLETED".equalsIgnoreCase(b.getStatus())) {
-                    spent += b.getFareAmount();
-                }
-                if ("COMPLETED".equalsIgnoreCase(b.getStatus())) {
-                    co2 += b.getDistanceKm() * 0.12;
-                }
-                try {
-                    Payment p = paymentDAO.getPaymentByBookingId(b.getBookingId());
-                    if (p != null && "PAID".equalsIgnoreCase(p.getPaymentStatus())) {
-                        paidBookings.add(b.getBookingId());
-                    }
-                } catch (SQLException ignored) {}
-            }
+        if (!refreshingBookings.compareAndSet(false, true)) return;
 
-            lblStatBookings.setText(String.valueOf(currentBookings.size()));
-            lblStatSpent.setText("₹" + String.format("%.0f", spent));
-            lblStatCo2.setText(String.format("%.1f kg", co2));
-            renderBookingsList();
-        } catch (SQLException ignored) {}
+        AppExecutor.supplyAsync(
+                () -> {
+                    List<Booking> bookings = bookingService.getPassengerBookings(passenger.getUserId());
+                    Set<Integer> paid = new HashSet<>();
+                    double spent = 0;
+                    double co2 = 0;
+                    for (Booking b : bookings) {
+                        if ("ACCEPTED".equalsIgnoreCase(b.getStatus()) || "COMPLETED".equalsIgnoreCase(b.getStatus())) {
+                            spent += b.getFareAmount();
+                        }
+                        if ("COMPLETED".equalsIgnoreCase(b.getStatus())) {
+                            co2 += b.getDistanceKm() * 0.12;
+                        }
+                        try {
+                            Payment p = paymentDAO.getPaymentByBookingId(b.getBookingId());
+                            if (p != null && "PAID".equalsIgnoreCase(p.getPaymentStatus())) {
+                                paid.add(b.getBookingId());
+                            }
+                        } catch (SQLException ignored) {}
+                    }
+                    return new Object[]{bookings, paid, spent, co2};
+                },
+                data -> {
+                    try {
+                        @SuppressWarnings("unchecked")
+                        List<Booking> bookings = (List<Booking>) data[0];
+                        @SuppressWarnings("unchecked")
+                        Set<Integer> paid = (Set<Integer>) data[1];
+                        double spent = (Double) data[2];
+                        double co2 = (Double) data[3];
+
+                        currentBookings = bookings;
+                        paidBookings.clear();
+                        paidBookings.addAll(paid);
+
+                        lblStatBookings.setText(String.valueOf(currentBookings.size()));
+                        lblStatSpent.setText("₹" + String.format("%.0f", spent));
+                        lblStatCo2.setText(String.format("%.1f kg", co2));
+                        renderBookingsList();
+                    } finally {
+                        refreshingBookings.set(false);
+                    }
+                },
+                ignored -> refreshingBookings.set(false)
+        );
     }
 
     private void renderBookingsList() {
